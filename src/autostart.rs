@@ -70,17 +70,21 @@ mod imp {
     use std::io;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::ptr;
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, WPARAM};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+
     use super::{format_run_command, RUN_SUBKEY, RUN_VALUE_NAME, TRAY_WINDOW_CLASS};
     use crate::log;
-    use crate::win32::{
-        to_wide_null, FindWindowW, PostMessageW, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, DWORD, ERROR_FILE_NOT_FOUND,
-        ERROR_SUCCESS, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, WM_CLOSE,
-    };
+    use crate::win32::to_wide_null;
 
     #[derive(Debug)]
     pub struct InstallReport {
@@ -126,44 +130,44 @@ mod imp {
 
     /// Read the current `HKCU\...\Run\rdpty` value if present.
     pub fn query_autostart() -> io::Result<Option<String>> {
-        let subkey = to_wide_null(RUN_SUBKEY);
-        let value_name = to_wide_null(RUN_VALUE_NAME);
-        let mut hkey: HKEY = ptr::null_mut();
+        let subkey = HSTRING::from(RUN_SUBKEY);
+        let value_name = HSTRING::from(RUN_VALUE_NAME);
+        let mut hkey = HKEY::default();
 
         let status = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                0,
+                &subkey,
+                None,
                 KEY_QUERY_VALUE,
                 &mut hkey,
             )
         };
-        if status as u32 == ERROR_FILE_NOT_FOUND {
+        if status == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
-        if status as u32 != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status));
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status.0 as i32));
         }
 
         let res = (|| -> io::Result<Option<String>> {
-            let mut value_type: DWORD = 0;
-            let mut byte_len: DWORD = 0;
+            let mut value_type = REG_VALUE_TYPE::default();
+            let mut byte_len: u32 = 0;
             let probe = unsafe {
                 RegQueryValueExW(
                     hkey,
-                    value_name.as_ptr(),
-                    ptr::null_mut(),
-                    &mut value_type,
-                    ptr::null_mut(),
-                    &mut byte_len,
+                    &value_name,
+                    None,
+                    Some(&mut value_type),
+                    None,
+                    Some(&mut byte_len),
                 )
             };
-            if probe as u32 == ERROR_FILE_NOT_FOUND {
+            if probe == ERROR_FILE_NOT_FOUND {
                 return Ok(None);
             }
-            if probe as u32 != ERROR_SUCCESS {
-                return Err(io::Error::from_raw_os_error(probe));
+            if probe != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(probe.0 as i32));
             }
             if byte_len == 0 {
                 return Ok(Some(String::new()));
@@ -171,19 +175,19 @@ mod imp {
 
             let word_len = (byte_len as usize + 1) / 2;
             let mut buf = vec![0u16; word_len];
-            let mut read_bytes = (word_len * 2) as DWORD;
+            let mut read_bytes = (word_len * 2) as u32;
             let read = unsafe {
                 RegQueryValueExW(
                     hkey,
-                    value_name.as_ptr(),
-                    ptr::null_mut(),
-                    &mut value_type,
-                    buf.as_mut_ptr() as *mut u8,
-                    &mut read_bytes,
+                    &value_name,
+                    None,
+                    Some(&mut value_type),
+                    Some(buf.as_mut_ptr() as *mut u8),
+                    Some(&mut read_bytes),
                 )
             };
-            if read as u32 != ERROR_SUCCESS {
-                return Err(io::Error::from_raw_os_error(read));
+            if read != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(read.0 as i32));
             }
 
             let actual_words = (read_bytes as usize / 2).min(buf.len());
@@ -196,7 +200,7 @@ mod imp {
         })();
 
         unsafe {
-            RegCloseKey(hkey);
+            let _ = RegCloseKey(hkey);
         }
         res
     }
@@ -208,44 +212,40 @@ mod imp {
     /// Enable sign-in autostart in `HKCU\...\Run` for `exe_path` and `args`.
     pub fn enable(exe_path: &Path, args: &[String]) -> io::Result<String> {
         let cmd = format_run_command(exe_path, args);
-        let subkey = to_wide_null(RUN_SUBKEY);
-        let value_name = to_wide_null(RUN_VALUE_NAME);
-        let data_wide = to_wide_null(&cmd);
+        let subkey = HSTRING::from(RUN_SUBKEY);
+        let value_name = HSTRING::from(RUN_VALUE_NAME);
+        let data_bytes: Vec<u8> = to_wide_null(&cmd)
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
 
-        let mut hkey: HKEY = ptr::null_mut();
+        let mut hkey = HKEY::default();
         let status = unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                0,
-                ptr::null_mut(),
-                0,
+                &subkey,
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
-                ptr::null(),
+                None,
                 &mut hkey,
-                ptr::null_mut(),
+                None,
             )
         };
-        if status as u32 != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status));
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status.0 as i32));
         }
 
         let set_status = unsafe {
-            RegSetValueExW(
-                hkey,
-                value_name.as_ptr(),
-                0,
-                REG_SZ,
-                data_wide.as_ptr() as *const u8,
-                (data_wide.len() * 2) as DWORD,
-            )
+            RegSetValueExW(hkey, &value_name, None, REG_SZ, Some(&data_bytes))
         };
         unsafe {
-            RegCloseKey(hkey);
+            let _ = RegCloseKey(hkey);
         }
 
-        if set_status as u32 != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(set_status));
+        if set_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(set_status.0 as i32));
         }
         Ok(cmd)
     }
@@ -253,35 +253,29 @@ mod imp {
     /// Disable sign-in autostart by removing `HKCU\...\Run\rdpty`.
     /// Returns `Ok(true)` if an entry existed and was removed.
     pub fn disable() -> io::Result<bool> {
-        let subkey = to_wide_null(RUN_SUBKEY);
-        let value_name = to_wide_null(RUN_VALUE_NAME);
-        let mut hkey: HKEY = ptr::null_mut();
+        let subkey = HSTRING::from(RUN_SUBKEY);
+        let value_name = HSTRING::from(RUN_VALUE_NAME);
+        let mut hkey = HKEY::default();
 
         let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                0,
-                KEY_SET_VALUE,
-                &mut hkey,
-            )
+            RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_SET_VALUE, &mut hkey)
         };
-        if status as u32 == ERROR_FILE_NOT_FOUND {
+        if status == ERROR_FILE_NOT_FOUND {
             return Ok(false);
         }
-        if status as u32 != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(status));
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status.0 as i32));
         }
 
-        let del = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
+        let del = unsafe { RegDeleteValueW(hkey, &value_name) };
         unsafe {
-            RegCloseKey(hkey);
+            let _ = RegCloseKey(hkey);
         }
 
-        if del as u32 == ERROR_FILE_NOT_FOUND {
+        if del == ERROR_FILE_NOT_FOUND {
             Ok(false)
-        } else if del as u32 != ERROR_SUCCESS {
-            Err(io::Error::from_raw_os_error(del))
+        } else if del != ERROR_SUCCESS {
+            Err(io::Error::from_raw_os_error(del.0 as i32))
         } else {
             Ok(true)
         }
@@ -289,27 +283,24 @@ mod imp {
 
     /// Returns `true` if a tray agent window is currently open in this session.
     pub fn is_tray_running() -> bool {
-        let cls = to_wide_null(TRAY_WINDOW_CLASS);
-        let hwnd = unsafe { FindWindowW(cls.as_ptr(), ptr::null()) };
-        !hwnd.is_null()
+        let cls = HSTRING::from(TRAY_WINDOW_CLASS);
+        unsafe { FindWindowW(&cls, PCWSTR::null()) }.is_ok()
     }
 
     /// Ask any running `rdpty` tray agent in this session to shut down cleanly,
     /// waiting up to `timeout` for it to exit.
     pub fn stop_running_tray(timeout: Duration) -> bool {
-        let cls = to_wide_null(TRAY_WINDOW_CLASS);
-        let hwnd = unsafe { FindWindowW(cls.as_ptr(), ptr::null()) };
-        if hwnd.is_null() {
+        let cls = HSTRING::from(TRAY_WINDOW_CLASS);
+        let Ok(hwnd) = (unsafe { FindWindowW(&cls, PCWSTR::null()) }) else {
             return false;
-        }
+        };
         unsafe {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));
-            let still = unsafe { FindWindowW(cls.as_ptr(), ptr::null()) };
-            if still.is_null() {
+            if unsafe { FindWindowW(&cls, PCWSTR::null()) }.is_err() {
                 // Give the process a brief moment to release its executable file lock.
                 thread::sleep(Duration::from_millis(100));
                 return true;

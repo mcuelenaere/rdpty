@@ -9,11 +9,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use windows::Win32::Foundation::HANDLE;
+
 use crate::conpty::{spawn_conpty, ConPtyControl};
 use crate::dvc::{open_dvc, DvcCanceller, DvcOpenError, DvcWriter};
 use crate::log;
 use crate::protocol::{Frame, FrameDecoder, DEFAULT_IMMEDIATE_SESSION_ID, SESSION_ID_CONTROL};
-use crate::win32::{create_event, set_event, wait_multiple, OwnedHandle, ResetEvent, HANDLE};
+use crate::win32::{create_event, reset_event, set_event, wait_multiple, OwnedHandle};
 
 /// Defensive cap on simultaneous ConPTY shells per DVC connection.
 pub const MAX_CONCURRENT_SHELLS: usize = 32;
@@ -262,9 +264,7 @@ impl SessionControl {
         active.cancelled = false;
         active.canceller = None;
         active.shells.clear();
-        unsafe {
-            ResetEvent(self.disconnect_event.raw());
-        }
+        reset_event(&self.disconnect_event);
         true
     }
 

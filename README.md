@@ -1,10 +1,10 @@
 # `rdpty`
 
-Zero-dependency Rust agent for streaming a **Windows ConPTY** shell directly over an **RDP Dynamic Virtual Channel (DVC)**.
+Lightweight Rust agent (built on `windows-rs`) for streaming a **Windows ConPTY** shell directly over an **RDP Dynamic Virtual Channel (DVC)**.
 
 - **Single portable Windows binary (`rdpty.exe`):** Runs as a windowless per-user system tray agent inside an active Windows RDP session with **no administrator rights required**.
 - **Self-installing per-user autostart:** Built-in `--install` / `--uninstall` and tray menu toggle using `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and `%LOCALAPPDATA%\Programs\rdpty\rdpty.exe` (no UAC prompt, no SCM service required).
-- **Shared wire codec (`rdpty::protocol`):** Platform-independent framing module you can reuse directly on your open-source RDP client side.
+- **Shared wire codec (`rdpty::protocol`):** Zero-dependency, platform-independent framing module you can reuse directly on your open-source RDP client side.
 
 ## Architecture
 

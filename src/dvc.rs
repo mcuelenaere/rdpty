@@ -8,19 +8,25 @@
 use std::ffi::{c_void, CString};
 use std::fmt;
 use std::io;
-use std::mem::{self, size_of};
+use std::mem::size_of;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use crate::protocol::{PduReassembler, CHANNEL_PDU_HEADER_LEN};
-use crate::win32::{
-    create_overlapped_event, last_os_error, CancelIoEx, DuplicateHandle, GetCurrentProcess,
-    GetLastError, GetOverlappedResult, OwnedHandle, ReadFile, ResetEvent, WTSFreeMemory,
-    WTSVirtualChannelClose, WTSVirtualChannelOpenEx, WTSVirtualChannelQuery, WriteFile,
-    DUPLICATE_SAME_ACCESS, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, FALSE,
-    HANDLE, OVERLAPPED, TRUE, WTS_CHANNEL_OPTION_DYNAMIC, WTS_CURRENT_SESSION,
-    WTS_VIRTUAL_FILE_HANDLE,
+use windows::core::{PCSTR, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    DuplicateHandle, GetLastError, DUPLICATE_SAME_ACCESS, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
+    ERROR_OPERATION_ABORTED, HANDLE,
 };
+use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::RemoteDesktop::{
+    WTSFreeMemory, WTSVirtualChannelClose, WTSVirtualChannelOpenEx, WTSVirtualChannelQuery,
+    WTSVirtualFileHandle, WTS_CHANNEL_OPTION_DYNAMIC, WTS_CURRENT_SESSION,
+};
+use windows::Win32::System::Threading::GetCurrentProcess;
+
+use crate::protocol::{PduReassembler, CHANNEL_PDU_HEADER_LEN};
+use crate::win32::{create_overlapped_event, reset_event, win_error, OwnedHandle};
 
 /// Error returned when opening an RDP Dynamic Virtual Channel.
 #[derive(Debug)]
@@ -83,7 +89,7 @@ unsafe impl Sync for DvcInner {}
 impl DvcInner {
     fn cancel_io(&self) {
         unsafe {
-            CancelIoEx(self.file_handle.raw(), ptr::null());
+            let _ = CancelIoEx(self.file_handle.raw(), None);
         }
     }
 }
@@ -93,7 +99,7 @@ impl Drop for DvcInner {
         self.cancel_io();
         // `file_handle` drops after `drop()` body; close WTS channel handle here.
         unsafe {
-            WTSVirtualChannelClose(self.wts_handle);
+            let _ = WTSVirtualChannelClose(self.wts_handle);
         }
     }
 }
@@ -134,34 +140,37 @@ pub fn open_dvc(channel_name: &str) -> Result<(DvcReader, DvcWriter, DvcCancelle
     let wts_handle = unsafe {
         WTSVirtualChannelOpenEx(
             WTS_CURRENT_SESSION,
-            c_name.as_ptr() as *mut i8,
+            PCSTR(c_name.as_ptr() as *const u8),
             WTS_CHANNEL_OPTION_DYNAMIC,
         )
-    };
-    if wts_handle.is_null() {
-        let os_code = unsafe { GetLastError() };
-        return Err(DvcOpenError::ChannelUnavailable {
+    }
+    .map_err(|err| {
+        let os_code = WIN32_ERROR::from_error(&err)
+            .map(|w| w.0)
+            .unwrap_or_else(|| unsafe { GetLastError().0 });
+        DvcOpenError::ChannelUnavailable {
             channel: channel_name.to_string(),
             os_code,
-        });
-    }
+        }
+    })?;
 
     let mut query_ptr: *mut c_void = ptr::null_mut();
     let mut query_len: u32 = 0;
-    let ok = unsafe {
+    if let Err(e) = unsafe {
         WTSVirtualChannelQuery(
             wts_handle,
-            WTS_VIRTUAL_FILE_HANDLE,
+            WTSVirtualFileHandle,
             &mut query_ptr,
             &mut query_len,
         )
-    };
-    if ok == FALSE {
-        let err = last_os_error("WTSVirtualChannelQuery(WTSVirtualFileHandle)");
+    } {
         unsafe {
-            WTSVirtualChannelClose(wts_handle);
+            let _ = WTSVirtualChannelClose(wts_handle);
         }
-        return Err(DvcOpenError::Io(err));
+        return Err(DvcOpenError::Io(win_error(
+            "WTSVirtualChannelQuery(WTSVirtualFileHandle)",
+            e,
+        )));
     }
 
     let dup_res = (|| -> io::Result<OwnedHandle> {
@@ -173,22 +182,20 @@ pub fn open_dvc(channel_name: &str) -> Result<(DvcReader, DvcWriter, DvcCancelle
         }
 
         let raw_file_handle = unsafe { *(query_ptr as *const HANDLE) };
-        let mut dup_handle: HANDLE = ptr::null_mut();
+        let mut dup_handle = HANDLE::default();
         let current_proc = unsafe { GetCurrentProcess() };
-        let dup_ok = unsafe {
+        unsafe {
             DuplicateHandle(
                 current_proc,
                 raw_file_handle,
                 current_proc,
                 &mut dup_handle,
                 0,
-                FALSE,
+                false,
                 DUPLICATE_SAME_ACCESS,
             )
-        };
-        if dup_ok == FALSE {
-            return Err(last_os_error("DuplicateHandle(WTSVirtualFileHandle)"));
         }
+        .map_err(|e| win_error("DuplicateHandle(WTSVirtualFileHandle)", e))?;
 
         OwnedHandle::new(dup_handle)
             .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "duplicated DVC handle is invalid"))
@@ -204,7 +211,7 @@ pub fn open_dvc(channel_name: &str) -> Result<(DvcReader, DvcWriter, DvcCancelle
         Ok(h) => h,
         Err(e) => {
             unsafe {
-                WTSVirtualChannelClose(wts_handle);
+                let _ = WTSVirtualChannelClose(wts_handle);
             }
             return Err(DvcOpenError::Io(e));
         }
@@ -239,46 +246,49 @@ impl DvcReader {
     /// Returns `Ok(None)` cleanly when the channel closes or I/O is cancelled.
     pub fn read_message(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
-            unsafe {
-                ResetEvent(self.event.raw());
-            }
+            reset_event(&self.event);
 
-            let mut ov: OVERLAPPED = unsafe { mem::zeroed() };
-            ov.hEvent = self.event.raw();
+            let mut ov = OVERLAPPED {
+                hEvent: self.event.raw(),
+                ..Default::default()
+            };
 
             let mut bytes_read: u32 = 0;
-            let ok = unsafe {
+            let read_res = unsafe {
                 ReadFile(
                     self.inner.file_handle.raw(),
-                    self.buf.as_mut_ptr() as *mut c_void,
-                    self.buf.len() as u32,
-                    &mut bytes_read,
-                    &mut ov,
+                    Some(&mut self.buf),
+                    Some(&mut bytes_read),
+                    Some(&mut ov),
                 )
             };
 
-            if ok == FALSE {
-                let code = unsafe { GetLastError() };
-                if code == ERROR_IO_PENDING {
-                    let ov_ok = unsafe {
-                        GetOverlappedResult(
-                            self.inner.file_handle.raw(),
-                            &mut ov,
-                            &mut bytes_read,
-                            TRUE,
-                        )
-                    };
-                    if ov_ok == FALSE {
-                        let ov_code = unsafe { GetLastError() };
-                        if ov_code == ERROR_OPERATION_ABORTED || ov_code == ERROR_BROKEN_PIPE {
-                            return Ok(None);
+            if let Err(e) = read_res {
+                match WIN32_ERROR::from_error(&e) {
+                    Some(ERROR_IO_PENDING) => {
+                        if let Err(ov_err) = unsafe {
+                            GetOverlappedResult(
+                                self.inner.file_handle.raw(),
+                                &ov,
+                                &mut bytes_read,
+                                true,
+                            )
+                        } {
+                            if matches!(
+                                WIN32_ERROR::from_error(&ov_err),
+                                Some(ERROR_OPERATION_ABORTED | ERROR_BROKEN_PIPE)
+                            ) {
+                                return Ok(None);
+                            }
+                            return Err(win_error("GetOverlappedResult(DVC ReadFile)", ov_err));
                         }
-                        return Err(last_os_error("GetOverlappedResult(DVC ReadFile)"));
                     }
-                } else if code == ERROR_OPERATION_ABORTED || code == ERROR_BROKEN_PIPE {
-                    return Ok(None);
-                } else {
-                    return Err(last_os_error("ReadFile(DVC)"));
+                    Some(ERROR_OPERATION_ABORTED | ERROR_BROKEN_PIPE) => {
+                        return Ok(None);
+                    }
+                    _ => {
+                        return Err(win_error("ReadFile(DVC)", e));
+                    }
                 }
             }
 
@@ -311,42 +321,33 @@ impl DvcWriter {
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "DVC writer lock poisoned"))?;
 
         while !data.is_empty() {
-            unsafe {
-                ResetEvent(event.raw());
-            }
+            reset_event(&event);
 
-            let mut ov: OVERLAPPED = unsafe { mem::zeroed() };
-            ov.hEvent = event.raw();
+            let mut ov = OVERLAPPED {
+                hEvent: event.raw(),
+                ..Default::default()
+            };
 
-            let chunk_len = data.len().min(u32::MAX as usize) as u32;
+            let chunk_len = data.len().min(u32::MAX as usize);
             let mut written: u32 = 0;
 
-            let ok = unsafe {
+            let write_res = unsafe {
                 WriteFile(
                     self.inner.file_handle.raw(),
-                    data.as_ptr() as *const c_void,
-                    chunk_len,
-                    &mut written,
-                    &mut ov,
+                    Some(&data[..chunk_len]),
+                    Some(&mut written),
+                    Some(&mut ov),
                 )
             };
 
-            if ok == FALSE {
-                let code = unsafe { GetLastError() };
-                if code == ERROR_IO_PENDING {
-                    let ov_ok = unsafe {
-                        GetOverlappedResult(
-                            self.inner.file_handle.raw(),
-                            &mut ov,
-                            &mut written,
-                            TRUE,
-                        )
-                    };
-                    if ov_ok == FALSE {
-                        return Err(last_os_error("GetOverlappedResult(DVC WriteFile)"));
+            if let Err(e) = write_res {
+                if WIN32_ERROR::from_error(&e) == Some(ERROR_IO_PENDING) {
+                    unsafe {
+                        GetOverlappedResult(self.inner.file_handle.raw(), &ov, &mut written, true)
                     }
+                    .map_err(|ov_err| win_error("GetOverlappedResult(DVC WriteFile)", ov_err))?;
                 } else {
-                    return Err(last_os_error("WriteFile(DVC)"));
+                    return Err(win_error("WriteFile(DVC)", e));
                 }
             }
 

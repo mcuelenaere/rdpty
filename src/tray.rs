@@ -8,12 +8,43 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::mem::{self, size_of};
+use std::mem::size_of;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
+
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HGDIOBJ, RGBQUAD,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+    CREATESTRUCTW, GWLP_USERDATA, HICON, ICONINFO, MF_CHECKED, MF_DISABLED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON, SM_CYSMICON, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NCCREATE, WM_NULL,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_USER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPED,
+    WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
+    WTS_SESSION_UNLOCK,
+};
 
 use crate::autostart::{self, TRAY_WINDOW_CLASS};
 use crate::bridge::{
@@ -21,30 +52,11 @@ use crate::bridge::{
 };
 use crate::icon::{render_tray_icon_bgra, IconBadge};
 use crate::log::{self, ErrorDeduplicator};
-use crate::win32::{
-    is_active_rdp_session, last_os_error, to_wide_null, AppendMenuW, CreateBitmap,
-    CreateDIBSection, CreateIconIndirect, CreateMutexW, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DeleteObject, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetDC, GetLastError, GetMessageW, GetModuleHandleW, GetSystemMetrics,
-    GetWindowLongPtrW, OwnedHandle, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, ReleaseDC, SetForegroundWindow, SetWindowLongPtrW, ShellExecuteW,
-    Shell_NotifyIconW, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CREATESTRUCTW, DIB_RGB_COLORS, ERROR_ALREADY_EXISTS, FALSE,
-    GWLP_USERDATA, HICON, HWND, ICONINFO, LPARAM, LRESULT, MF_CHECKED, MF_DISABLED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_FOR_THIS_SESSION, POINT, RGBQUAD, SM_CXSMICON,
-    SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TRUE, UINT,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NCCREATE,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_USER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WPARAM,
-    WS_OVERLAPPED, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOGOFF,
-    WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
-};
+use crate::win32::{is_active_rdp_session, last_os_error, win_error, OwnedHandle};
 
-const TRAY_ICON_ID: UINT = 1;
-const WM_NULL: UINT = 0x0000;
-const WM_APP_TRAY: UINT = WM_USER + 1;
-const WM_APP_STATE_UPDATE: UINT = WM_USER + 2;
+const TRAY_ICON_ID: u32 = 1;
+const WM_APP_TRAY: u32 = WM_USER + 1;
+const WM_APP_STATE_UPDATE: u32 = WM_USER + 2;
 
 const IDM_STATUS: usize = 1001;
 const IDM_DISCONNECT: usize = 1002;
@@ -77,7 +89,9 @@ impl TrayIcons {
         let listening = match create_hicon(size, IconBadge::Listening) {
             Ok(h) => h,
             Err(e) => {
-                unsafe { DestroyIcon(idle) };
+                unsafe {
+                    let _ = DestroyIcon(idle);
+                }
                 return Err(e);
             }
         };
@@ -85,8 +99,8 @@ impl TrayIcons {
             Ok(h) => h,
             Err(e) => {
                 unsafe {
-                    DestroyIcon(idle);
-                    DestroyIcon(listening);
+                    let _ = DestroyIcon(idle);
+                    let _ = DestroyIcon(listening);
                 }
                 return Err(e);
             }
@@ -95,9 +109,9 @@ impl TrayIcons {
             Ok(h) => h,
             Err(e) => {
                 unsafe {
-                    DestroyIcon(idle);
-                    DestroyIcon(listening);
-                    DestroyIcon(connected);
+                    let _ = DestroyIcon(idle);
+                    let _ = DestroyIcon(listening);
+                    let _ = DestroyIcon(connected);
                 }
                 return Err(e);
             }
@@ -124,10 +138,10 @@ impl TrayIcons {
 impl Drop for TrayIcons {
     fn drop(&mut self) {
         unsafe {
-            DestroyIcon(self.idle);
-            DestroyIcon(self.listening);
-            DestroyIcon(self.connected);
-            DestroyIcon(self.error);
+            let _ = DestroyIcon(self.idle);
+            let _ = DestroyIcon(self.listening);
+            let _ = DestroyIcon(self.connected);
+            let _ = DestroyIcon(self.error);
         }
     }
 }
@@ -136,7 +150,7 @@ struct TrayWindowState {
     control: Arc<SessionControl>,
     shared_state: Arc<Mutex<AgentState>>,
     icons: TrayIcons,
-    taskbar_created_msg: UINT,
+    taskbar_created_msg: u32,
     autostart_args: Vec<String>,
     tray_added: bool,
     wts_registered: bool,
@@ -165,23 +179,19 @@ pub fn run_tray(config: TrayConfig) -> io::Result<()> {
     let shared_state = Arc::new(Mutex::new(initial_state));
     let icons = TrayIcons::create()?;
 
-    let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
-    let class_name = to_wide_null(TRAY_WINDOW_CLASS);
-    let window_title = to_wide_null("rdpty");
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(PCWSTR::null()) }
+        .map_err(|e| win_error("GetModuleHandleW", e))?
+        .into();
+    let class_name = HSTRING::from(TRAY_WINDOW_CLASS);
 
     let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as UINT,
-        style: 0,
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(window_proc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
         hInstance: hinstance,
         hIcon: icons.listening,
-        hCursor: ptr::null_mut(),
-        hbrBackground: ptr::null_mut(),
-        lpszMenuName: ptr::null(),
-        lpszClassName: class_name.as_ptr(),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
         hIconSm: icons.listening,
+        ..Default::default()
     };
 
     let atom = unsafe { RegisterClassExW(&wc) };
@@ -189,8 +199,7 @@ pub fn run_tray(config: TrayConfig) -> io::Result<()> {
         return Err(last_os_error("RegisterClassExW"));
     }
 
-    let taskbar_msg_name = to_wide_null("TaskbarCreated");
-    let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
     let boxed_state = Box::new(TrayWindowState {
         control: Arc::clone(&control),
@@ -203,42 +212,38 @@ pub fn run_tray(config: TrayConfig) -> io::Result<()> {
     });
     let state_ptr = Box::into_raw(boxed_state);
 
-    let hwnd = unsafe {
+    let hwnd = match unsafe {
         CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            window_title.as_ptr(),
+            WINDOW_EX_STYLE::default(),
+            &class_name,
+            w!("rdpty"),
             WS_OVERLAPPED,
             0,
             0,
             0,
             0,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            hinstance,
-            state_ptr as *mut c_void,
+            None,
+            None,
+            Some(hinstance),
+            Some(state_ptr as *const c_void),
         )
-    };
-
-    if hwnd.is_null() {
-        let err = last_os_error("CreateWindowExW");
-        unsafe {
-            drop(Box::from_raw(state_ptr));
-            UnregisterClassW(class_name.as_ptr(), hinstance);
+    } {
+        Ok(h) => h,
+        Err(e) => {
+            unsafe {
+                drop(Box::from_raw(state_ptr));
+                let _ = UnregisterClassW(&class_name, Some(hinstance));
+            }
+            return Err(win_error("CreateWindowExW", e));
         }
-        return Err(err);
-    }
+    };
 
     // Register WTS session change notifications and add initial tray icon.
     unsafe {
         let st = &mut *state_ptr;
-        if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != FALSE {
-            st.wts_registered = true;
-        } else {
-            log::error(&format!(
-                "WTSRegisterSessionNotification failed: {}",
-                io::Error::last_os_error()
-            ));
+        match WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+            Ok(()) => st.wts_registered = true,
+            Err(e) => log::error(&format!("WTSRegisterSessionNotification failed: {e}")),
         }
         add_or_update_tray_icon(hwnd, st);
     }
@@ -248,7 +253,7 @@ pub fn run_tray(config: TrayConfig) -> io::Result<()> {
     let worker_state = Arc::clone(&shared_state);
     let worker_session = config.session.clone();
     let worker_retry_ms = config.retry_ms.max(500);
-    let hwnd_raw = hwnd as usize;
+    let hwnd_raw = hwnd.0 as usize;
 
     let worker = thread::spawn(move || {
         worker_loop(
@@ -261,14 +266,14 @@ pub fn run_tray(config: TrayConfig) -> io::Result<()> {
     });
 
     // Standard Win32 message loop.
-    let mut msg: MSG = unsafe { mem::zeroed() };
+    let mut msg = MSG::default();
     loop {
-        let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
-        if ret <= 0 {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 <= 0 {
             break;
         }
         unsafe {
-            TranslateMessage(&msg);
+            let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
@@ -279,7 +284,7 @@ pub fn run_tray(config: TrayConfig) -> io::Result<()> {
 
     unsafe {
         drop(Box::from_raw(state_ptr));
-        UnregisterClassW(class_name.as_ptr(), hinstance);
+        let _ = UnregisterClassW(&class_name, Some(hinstance));
     }
 
     log::info("rdpty tray agent stopped");
@@ -320,7 +325,12 @@ fn worker_loop(
             }
             if changed {
                 unsafe {
-                    PostMessageW(hwnd_raw as HWND, WM_APP_STATE_UPDATE, 0, 0);
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut c_void)),
+                        WM_APP_STATE_UPDATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
             }
         })
@@ -469,12 +479,12 @@ fn worker_loop(
 
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
-    msg: UINT,
+    msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCREATE {
-        let cs = lparam as *const CREATESTRUCTW;
+        let cs = lparam.0 as *const CREATESTRUCTW;
         if !cs.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
         }
@@ -491,70 +501,72 @@ unsafe extern "system" fn window_proc(
         log::info("explorer taskbar recreated; restoring tray icon");
         state.tray_added = false;
         add_or_update_tray_icon(hwnd, state);
-        return 0;
+        return LRESULT(0);
     }
 
     match msg {
         WM_APP_TRAY => {
-            let event = (lparam as u32) & 0xFFFF;
+            let event = (lparam.0 as u32) & 0xFFFF;
             if event == WM_RBUTTONUP || event == WM_CONTEXTMENU || event == WM_LBUTTONUP {
                 show_context_menu(hwnd, state);
             }
-            0
+            LRESULT(0)
         }
         WM_APP_STATE_UPDATE => {
             add_or_update_tray_icon(hwnd, state);
-            0
+            LRESULT(0)
         }
         WM_COMMAND => {
-            let cmd_id = wparam & 0xFFFF;
+            let cmd_id = wparam.0 & 0xFFFF;
             handle_menu_command(hwnd, state, cmd_id);
-            0
+            LRESULT(0)
         }
         WM_WTSSESSION_CHANGE => {
-            match wparam {
+            match wparam.0 as u32 {
                 WTS_REMOTE_CONNECT | WTS_SESSION_UNLOCK | WTS_SESSION_LOGON => {
                     log::info(&format!(
-                        "WTS session notification 0x{wparam:x}; waking DVC worker"
+                        "WTS session notification 0x{:x}; waking DVC worker",
+                        wparam.0
                     ));
                     state.control.wake();
                 }
                 WTS_REMOTE_DISCONNECT | WTS_SESSION_LOGOFF => {
                     log::info(&format!(
-                        "WTS session notification 0x{wparam:x}; cancelling active DVC"
+                        "WTS session notification 0x{:x}; cancelling active DVC",
+                        wparam.0
                     ));
                     state.control.request_disconnect();
                 }
                 _ => {}
             }
-            0
+            LRESULT(0)
         }
-        WM_QUERYENDSESSION => TRUE as LRESULT,
+        WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
-            if wparam != 0 {
+            if wparam.0 != 0 {
                 log::info("Windows session ending; shutting down rdpty");
                 state.control.request_shutdown();
                 remove_tray_icon(hwnd, state);
-                DestroyWindow(hwnd);
+                let _ = DestroyWindow(hwnd);
             }
-            0
+            LRESULT(0)
         }
         WM_CLOSE => {
             state.control.request_shutdown();
-            DestroyWindow(hwnd);
-            0
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
         }
         WM_DESTROY => {
             state.control.request_shutdown();
             remove_tray_icon(hwnd, state);
             if state.wts_registered {
-                WTSUnRegisterSessionNotification(hwnd);
+                let _ = WTSUnRegisterSessionNotification(hwnd);
                 state.wts_registered = false;
             }
             // Clear user data before returning so no message can touch freed memory later.
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);
-            0
+            LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -569,22 +581,24 @@ unsafe fn add_or_update_tray_icon(hwnd: HWND, state: &mut TrayWindowState) {
         guard.clone()
     };
 
-    let mut nid: NOTIFYICONDATAW = mem::zeroed();
-    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = TRAY_ICON_ID;
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    nid.uCallbackMessage = WM_APP_TRAY;
-    nid.hIcon = state.icons.for_state(&snapshot);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: state.icons.for_state(&snapshot),
+        ..Default::default()
+    };
     write_tooltip(&mut nid.szTip, &snapshot.tooltip());
 
     if state.tray_added {
-        if Shell_NotifyIconW(NIM_MODIFY, &nid) == FALSE {
-            if Shell_NotifyIconW(NIM_ADD, &nid) == FALSE {
-                state.tray_added = false;
-            }
+        if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+            && !Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+        {
+            state.tray_added = false;
         }
-    } else if Shell_NotifyIconW(NIM_ADD, &nid) != FALSE {
+    } else if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
         state.tray_added = true;
     }
 }
@@ -593,19 +607,20 @@ unsafe fn remove_tray_icon(hwnd: HWND, state: &mut TrayWindowState) {
     if !state.tray_added {
         return;
     }
-    let mut nid: NOTIFYICONDATAW = mem::zeroed();
-    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = TRAY_ICON_ID;
-    Shell_NotifyIconW(NIM_DELETE, &nid);
+    let nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     state.tray_added = false;
 }
 
 unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
-    let menu = CreatePopupMenu();
-    if menu.is_null() {
+    let Ok(menu) = CreatePopupMenu() else {
         return;
-    }
+    };
 
     let snapshot = {
         let guard = match state.shared_state.lock() {
@@ -615,14 +630,14 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
         guard.clone()
     };
 
-    let status_w = to_wide_null(&snapshot.menu_label());
-    AppendMenuW(
+    let status_h = HSTRING::from(snapshot.menu_label());
+    let _ = AppendMenuW(
         menu,
         MF_STRING | MF_DISABLED | MF_GRAYED,
         IDM_STATUS,
-        status_w.as_ptr(),
+        &status_h,
     );
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
     let active_shells = snapshot.active_shells();
     let disconnect_flags = if active_shells > 0 {
@@ -635,52 +650,50 @@ unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
     } else {
         "Disconnect Active Session".to_string()
     };
-    let disconnect_w = to_wide_null(&disconnect_label);
-    AppendMenuW(menu, disconnect_flags, IDM_DISCONNECT, disconnect_w.as_ptr());
+    let disconnect_h = HSTRING::from(disconnect_label);
+    let _ = AppendMenuW(menu, disconnect_flags, IDM_DISCONNECT, &disconnect_h);
 
     let retry_flags = if snapshot.is_connected() {
         MF_STRING | MF_DISABLED | MF_GRAYED
     } else {
         MF_STRING
     };
-    let retry_w = to_wide_null("Retry Connection");
-    AppendMenuW(menu, retry_flags, IDM_RETRY, retry_w.as_ptr());
-
-    let log_w = to_wide_null("Open Log File");
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, log_w.as_ptr());
-
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    let _ = AppendMenuW(menu, retry_flags, IDM_RETRY, w!("Retry Connection"));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_LOG, w!("Open Log File"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
     let autostart_flags = if autostart::is_enabled() {
         MF_STRING | MF_CHECKED
     } else {
         MF_STRING | MF_UNCHECKED
     };
-    let autostart_w = to_wide_null("Start at Windows Sign-in");
-    AppendMenuW(menu, autostart_flags, IDM_AUTOSTART, autostart_w.as_ptr());
+    let _ = AppendMenuW(
+        menu,
+        autostart_flags,
+        IDM_AUTOSTART,
+        w!("Start at Windows Sign-in"),
+    );
 
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-
-    let quit_w = to_wide_null("Quit");
-    AppendMenuW(menu, MF_STRING, IDM_QUIT, quit_w.as_ptr());
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("Quit"));
 
     let mut pt = POINT::default();
-    GetCursorPos(&mut pt);
+    let _ = GetCursorPos(&mut pt);
 
     // Per Win32 shell guidelines, set foreground before TrackPopupMenu and
     // post a dummy WM_NULL afterward so the menu dismisses reliably.
-    SetForegroundWindow(hwnd);
-    TrackPopupMenu(
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(
         menu,
         TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
         pt.x,
         pt.y,
-        0,
+        None,
         hwnd,
-        ptr::null(),
+        None,
     );
-    PostMessageW(hwnd, WM_NULL, 0, 0);
-    DestroyMenu(menu);
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(menu);
 }
 
 unsafe fn handle_menu_command(hwnd: HWND, state: &mut TrayWindowState, cmd_id: usize) {
@@ -695,14 +708,13 @@ unsafe fn handle_menu_command(hwnd: HWND, state: &mut TrayWindowState, cmd_id: u
         }
         IDM_OPEN_LOG => {
             let path = log::ensure_log_file();
-            let op = to_wide_null("open");
-            let file = to_wide_null(&path.to_string_lossy());
+            let file = HSTRING::from(path.as_os_str());
             ShellExecuteW(
-                hwnd,
-                op.as_ptr(),
-                file.as_ptr(),
-                ptr::null(),
-                ptr::null(),
+                Some(hwnd),
+                w!("open"),
+                &file,
+                PCWSTR::null(),
+                PCWSTR::null(),
                 SW_SHOWNORMAL,
             );
         }
@@ -723,7 +735,7 @@ unsafe fn handle_menu_command(hwnd: HWND, state: &mut TrayWindowState, cmd_id: u
         }
         IDM_QUIT => {
             log::info("user requested Quit from tray menu");
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         _ => {}
     }
@@ -753,11 +765,13 @@ fn acquire_single_instance(channel_name: &str) -> io::Result<Option<OwnedHandle>
             }
         })
         .collect();
-    let mutex_name = to_wide_null(&format!("Local\\rdpty_tray_{sanitized}"));
+    let mutex_name = HSTRING::from(format!("Local\\rdpty_tray_{sanitized}"));
 
-    let handle = unsafe { CreateMutexW(ptr::null(), FALSE, mutex_name.as_ptr()) };
+    let handle = unsafe { CreateMutexW(None, false, &mutex_name) }
+        .map_err(|e| win_error("CreateMutexW", e))?;
     let last_err = unsafe { GetLastError() };
-    let owned = OwnedHandle::new(handle).ok_or_else(|| last_os_error("CreateMutexW"))?;
+    let owned = OwnedHandle::new(handle)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "CreateMutexW returned invalid handle"))?;
 
     if last_err == ERROR_ALREADY_EXISTS {
         return Ok(None);
@@ -776,39 +790,30 @@ fn create_hicon(size: usize, badge: IconBadge) -> io::Result<HICON> {
             biHeight: -size_i32, // Top-down DIB
             biPlanes: 1,
             biBitCount: 32,
-            biCompression: BI_RGB,
+            biCompression: BI_RGB.0,
             biSizeImage: 0,
             biXPelsPerMeter: 0,
             biYPelsPerMeter: 0,
             biClrUsed: 0,
             biClrImportant: 0,
         },
-        bmiColors: [RGBQUAD {
-            rgbBlue: 0,
-            rgbGreen: 0,
-            rgbRed: 0,
-            rgbReserved: 0,
-        }],
+        bmiColors: [RGBQUAD::default()],
     };
 
     unsafe {
-        let hdc = GetDC(ptr::null_mut());
+        let hdc = GetDC(None);
         let mut bits: *mut c_void = ptr::null_mut();
-        let hbm_color = CreateDIBSection(
-            hdc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits,
-            ptr::null_mut(),
-            0,
-        );
-        ReleaseDC(ptr::null_mut(), hdc);
+        let hbm_color_res =
+            CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        ReleaseDC(None, hdc);
 
-        if hbm_color.is_null() || bits.is_null() {
-            if !hbm_color.is_null() {
-                DeleteObject(hbm_color);
-            }
-            return Err(last_os_error("CreateDIBSection"));
+        let hbm_color = hbm_color_res.map_err(|e| win_error("CreateDIBSection", e))?;
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ::from(hbm_color));
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "CreateDIBSection returned null pixel buffer",
+            ));
         }
 
         ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
@@ -821,28 +826,25 @@ fn create_hicon(size: usize, badge: IconBadge) -> io::Result<HICON> {
             size_i32,
             1,
             1,
-            mask_bits.as_ptr() as *const c_void,
+            Some(mask_bits.as_ptr() as *const c_void),
         );
-        if hbm_mask.is_null() {
-            DeleteObject(hbm_color);
+        if hbm_mask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ::from(hbm_color));
             return Err(last_os_error("CreateBitmap"));
         }
 
         let icon_info = ICONINFO {
-            fIcon: TRUE,
+            fIcon: true.into(),
             xHotspot: 0,
             yHotspot: 0,
             hbmMask: hbm_mask,
             hbmColor: hbm_color,
         };
-        let hicon = CreateIconIndirect(&icon_info);
+        let hicon_res = CreateIconIndirect(&icon_info);
 
-        DeleteObject(hbm_color);
-        DeleteObject(hbm_mask);
+        let _ = DeleteObject(HGDIOBJ::from(hbm_color));
+        let _ = DeleteObject(HGDIOBJ::from(hbm_mask));
 
-        if hicon.is_null() {
-            return Err(last_os_error("CreateIconIndirect"));
-        }
-        Ok(hicon)
+        hicon_res.map_err(|e| win_error("CreateIconIndirect", e))
     }
 }

@@ -6,19 +6,26 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::mem::{self, size_of};
-use std::ptr;
+use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
-use crate::win32::{
-    hresult_error, last_os_error, wait_multiple, ClosePseudoConsole, CreatePipe, CreateProcessW,
-    CreatePseudoConsole, DeleteProcThreadAttributeList, GetExitCodeProcess, GetLastError,
-    InitializeProcThreadAttributeList, OwnedHandle, ReadFile, ResizePseudoConsole,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, WriteFile, COORD,
-    ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, EXTENDED_STARTUPINFO_PRESENT, FALSE, HANDLE,
-    HPCON, INFINITE, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
-    WAIT_OBJECT_0,
+use windows::core::{PCWSTR, PWSTR, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_OBJECT_0,
 };
+use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows::Win32::System::Console::{
+    ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
+};
+use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+};
+
+use crate::win32::{last_os_error, to_wide_null, wait_multiple, win_error, OwnedHandle};
 
 struct PseudoConsoleHandle {
     hpc: Mutex<Option<HPCON>>,
@@ -46,11 +53,8 @@ impl PseudoConsoleHandle {
             X: cols.clamp(1, i16::MAX as u16) as i16,
             Y: rows.clamp(1, i16::MAX as u16) as i16,
         };
-        let hr = unsafe { ResizePseudoConsole(hpc, coord) };
-        if hr < 0 {
-            return Err(hresult_error("ResizePseudoConsole", hr));
-        }
-        Ok(())
+        unsafe { ResizePseudoConsole(hpc, coord) }
+            .map_err(|e| win_error("ResizePseudoConsole", e))
     }
 
     /// Explicitly close the pseudo console. This causes `conhost.exe` to flush
@@ -81,22 +85,21 @@ impl ConPtyOutput {
     /// Read up to `buf.len()` bytes from the ConPTY output pipe.
     /// Returns `Ok(0)` on EOF (`ERROR_BROKEN_PIPE`).
     pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let cap = buf.len().min(u32::MAX as usize);
         let mut read_bytes: u32 = 0;
-        let ok = unsafe {
+        let res = unsafe {
             ReadFile(
                 self.pipe_read.raw(),
-                buf.as_mut_ptr() as *mut c_void,
-                buf.len().min(u32::MAX as usize) as u32,
-                &mut read_bytes,
-                ptr::null_mut(),
+                Some(&mut buf[..cap]),
+                Some(&mut read_bytes),
+                None,
             )
         };
-        if ok == FALSE {
-            let code = unsafe { GetLastError() };
-            if code == ERROR_BROKEN_PIPE {
+        if let Err(e) = res {
+            if WIN32_ERROR::from_error(&e) == Some(ERROR_BROKEN_PIPE) {
                 return Ok(0);
             }
-            return Err(last_os_error("ReadFile(ConPTY output)"));
+            return Err(win_error("ReadFile(ConPTY output)", e));
         }
         Ok(read_bytes as usize)
     }
@@ -123,19 +126,17 @@ impl ConPtyControl {
             .lock()
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "ConPTY input lock poisoned"))?;
         while !data.is_empty() {
+            let chunk_len = data.len().min(u32::MAX as usize);
             let mut written: u32 = 0;
-            let ok = unsafe {
+            unsafe {
                 WriteFile(
                     pipe.raw(),
-                    data.as_ptr() as *const c_void,
-                    data.len().min(u32::MAX as usize) as u32,
-                    &mut written,
-                    ptr::null_mut(),
+                    Some(&data[..chunk_len]),
+                    Some(&mut written),
+                    None,
                 )
-            };
-            if ok == FALSE {
-                return Err(last_os_error("WriteFile(ConPTY input)"));
             }
+            .map_err(|e| win_error("WriteFile(ConPTY input)", e))?;
             if written == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -183,17 +184,15 @@ impl ConPtyControl {
 
     fn exit_code(&self) -> io::Result<u32> {
         let mut exit_code: u32 = 0;
-        let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut exit_code) };
-        if ok == FALSE {
-            return Err(last_os_error("GetExitCodeProcess"));
-        }
+        unsafe { GetExitCodeProcess(self.process.raw(), &mut exit_code) }
+            .map_err(|e| win_error("GetExitCodeProcess", e))?;
         Ok(exit_code)
     }
 
     /// Forcefully terminate the child process (used when the DVC drops).
     pub fn terminate(&self) {
         unsafe {
-            TerminateProcess(self.process.raw(), 1);
+            let _ = TerminateProcess(self.process.raw(), 1);
         }
     }
 
@@ -214,19 +213,8 @@ pub fn spawn_conpty(command: &str, cols: u16, rows: u16) -> io::Result<(ConPtyCo
         X: cols.clamp(1, i16::MAX as u16) as i16,
         Y: rows.clamp(1, i16::MAX as u16) as i16,
     };
-    let mut hpc: HPCON = ptr::null_mut();
-    let hr = unsafe {
-        CreatePseudoConsole(
-            size,
-            pty_in_read.raw(),
-            pty_out_write.raw(),
-            0,
-            &mut hpc,
-        )
-    };
-    if hr < 0 {
-        return Err(hresult_error("CreatePseudoConsole", hr));
-    }
+    let hpc = unsafe { CreatePseudoConsole(size, pty_in_read.raw(), pty_out_write.raw(), 0) }
+        .map_err(|e| win_error("CreatePseudoConsole", e))?;
 
     // Close the ConPTY-side ends immediately in the parent process; ConPTY holds
     // its own duplicates and keeping `pty_out_write` open would prevent EOF.
@@ -237,24 +225,21 @@ pub fn spawn_conpty(command: &str, cols: u16, rows: u16) -> io::Result<(ConPtyCo
 
     // 3. Prepare STARTUPINFOEXW with PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE.
     let mut attr_size: usize = 0;
-    let init_probe = unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size) };
-    if init_probe == FALSE {
-        let code = unsafe { GetLastError() };
-        if code != ERROR_INSUFFICIENT_BUFFER {
-            return Err(last_os_error("InitializeProcThreadAttributeList(size)"));
+    if let Err(e) = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut attr_size) } {
+        if WIN32_ERROR::from_error(&e) != Some(ERROR_INSUFFICIENT_BUFFER) {
+            return Err(win_error("InitializeProcThreadAttributeList(size)", e));
         }
     }
 
-    // Allocate 8-byte-aligned backing storage for the attribute list.
+    // Allocate pointer-aligned backing storage for the attribute list.
     let attr_words = (attr_size + size_of::<usize>() - 1) / size_of::<usize>();
     let mut attr_storage = vec![0usize; attr_words.max(1)];
-    let attr_ptr = attr_storage.as_mut_ptr() as *mut c_void;
+    let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_storage.as_mut_ptr() as *mut c_void);
 
-    if unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) } == FALSE {
-        return Err(last_os_error("InitializeProcThreadAttributeList"));
-    }
+    unsafe { InitializeProcThreadAttributeList(Some(attr_list), 1, None, &mut attr_size) }
+        .map_err(|e| win_error("InitializeProcThreadAttributeList", e))?;
 
-    struct AttrListGuard(*mut c_void);
+    struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
     impl Drop for AttrListGuard {
         fn drop(&mut self) {
             unsafe {
@@ -262,52 +247,51 @@ pub fn spawn_conpty(command: &str, cols: u16, rows: u16) -> io::Result<(ConPtyCo
             }
         }
     }
-    let _attr_guard = AttrListGuard(attr_ptr);
+    let _attr_guard = AttrListGuard(attr_list);
 
     // Note: Per Microsoft's ConPTY spec, lpValue is `hpc` itself (NOT `&hpc`).
-    let upd_ok = unsafe {
+    unsafe {
         UpdateProcThreadAttribute(
-            attr_ptr,
+            attr_list,
             0,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-            hpc,
+            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+            Some(hpc.0 as *const c_void),
             size_of::<HPCON>(),
-            ptr::null_mut(),
-            ptr::null_mut(),
+            None,
+            None,
         )
-    };
-    if upd_ok == FALSE {
-        return Err(last_os_error(
-            "UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE)",
-        ));
     }
+    .map_err(|e| {
+        win_error(
+            "UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE)",
+            e,
+        )
+    })?;
 
-    let mut si_ex: STARTUPINFOEXW = unsafe { mem::zeroed() };
+    let mut si_ex = STARTUPINFOEXW::default();
     si_ex.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    si_ex.lpAttributeList = attr_ptr;
+    si_ex.lpAttributeList = attr_list;
 
     // CreateProcessW requires a mutable NUL-terminated UTF-16 command line.
-    let mut cmd_utf16: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+    let mut cmd_utf16 = to_wide_null(command);
+    let mut pi = PROCESS_INFORMATION::default();
 
-    // Do NOT set STARTF_USESTDHANDLES or bInheritHandles = TRUE for ConPTY.
-    let created = unsafe {
+    // Do NOT set STARTF_USESTDHANDLES or bInheritHandles = true for ConPTY.
+    unsafe {
         CreateProcessW(
-            ptr::null(),
-            cmd_utf16.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            FALSE,
+            PCWSTR::null(),
+            Some(PWSTR(cmd_utf16.as_mut_ptr())),
+            None,
+            None,
+            false,
             EXTENDED_STARTUPINFO_PRESENT,
-            ptr::null_mut(),
-            ptr::null(),
+            None,
+            PCWSTR::null(),
             &si_ex.StartupInfo,
             &mut pi,
         )
-    };
-    if created == FALSE {
-        return Err(last_os_error(&format!("CreateProcessW({command:?})")));
     }
+    .map_err(|e| win_error(&format!("CreateProcessW({command:?})"), e))?;
 
     // Close the main thread handle immediately; we only track the process handle.
     let _thread_handle = OwnedHandle::new(pi.hThread);
@@ -328,12 +312,10 @@ pub fn spawn_conpty(command: &str, cols: u16, rows: u16) -> io::Result<(ConPtyCo
 }
 
 fn create_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
-    let mut read_h: HANDLE = ptr::null_mut();
-    let mut write_h: HANDLE = ptr::null_mut();
-    let ok = unsafe { CreatePipe(&mut read_h, &mut write_h, ptr::null(), 0) };
-    if ok == FALSE {
-        return Err(last_os_error("CreatePipe"));
-    }
+    let mut read_h = HANDLE::default();
+    let mut write_h = HANDLE::default();
+    unsafe { CreatePipe(&mut read_h, &mut write_h, None, 0) }
+        .map_err(|e| win_error("CreatePipe", e))?;
     let r = OwnedHandle::new(read_h)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "CreatePipe read handle invalid"))?;
     let w = OwnedHandle::new(write_h)
