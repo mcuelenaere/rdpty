@@ -6,6 +6,7 @@
 //! serialization deadlock when reading and writing concurrently.
 
 use std::ffi::{c_void, CString};
+use std::fmt;
 use std::io;
 use std::mem::{self, size_of};
 use std::ptr;
@@ -20,6 +21,52 @@ use crate::win32::{
     HANDLE, OVERLAPPED, TRUE, WTS_CHANNEL_OPTION_DYNAMIC, WTS_CURRENT_SESSION,
     WTS_VIRTUAL_FILE_HANDLE,
 };
+
+/// Error returned when opening an RDP Dynamic Virtual Channel.
+#[derive(Debug)]
+pub enum DvcOpenError {
+    /// `WTSVirtualChannelOpenEx` failed — typically because the connected RDP
+    /// client does not support `DRDYNVC` or rejected this channel name.
+    ChannelUnavailable { channel: String, os_code: u32 },
+    /// Unexpected OS/handle error after the channel opened.
+    Io(io::Error),
+}
+
+impl fmt::Display for DvcOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ChannelUnavailable { channel, os_code } => {
+                // `WTSVirtualChannelOpenEx` commonly returns Win32 317 (unmapped
+                // RDP NTSTATUS) or 31 (ERROR_GEN_FAILURE) when the RDP client
+                // does not advertise/accept the requested DVC.
+                write!(
+                    f,
+                    "RDP client does not support DVC {channel:?} (Win32 error {os_code})"
+                )
+            }
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for DvcOpenError {}
+
+impl From<io::Error> for DvcOpenError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<DvcOpenError> for io::Error {
+    fn from(err: DvcOpenError) -> Self {
+        match err {
+            DvcOpenError::Io(e) => e,
+            other @ DvcOpenError::ChannelUnavailable { .. } => {
+                io::Error::new(io::ErrorKind::NotConnected, other.to_string())
+            }
+        }
+    }
+}
 
 /// Read buffer size for raw `ReadFile` chunks (covers both the default 1600-byte
 /// chunk length and larger negotiated DVC chunk lengths, plus the 8-byte header).
@@ -80,7 +127,7 @@ pub struct DvcWriter {
 
 /// Open a named Dynamic Virtual Channel in the current RDP session and split it
 /// into independent concurrent reader, writer, and cancellation handles.
-pub fn open_dvc(channel_name: &str) -> io::Result<(DvcReader, DvcWriter, DvcCanceller)> {
+pub fn open_dvc(channel_name: &str) -> Result<(DvcReader, DvcWriter, DvcCanceller), DvcOpenError> {
     let c_name = CString::new(channel_name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "channel name contains NUL"))?;
 
@@ -92,9 +139,11 @@ pub fn open_dvc(channel_name: &str) -> io::Result<(DvcReader, DvcWriter, DvcCanc
         )
     };
     if wts_handle.is_null() {
-        return Err(last_os_error(&format!(
-            "WTSVirtualChannelOpenEx({channel_name:?})"
-        )));
+        let os_code = unsafe { GetLastError() };
+        return Err(DvcOpenError::ChannelUnavailable {
+            channel: channel_name.to_string(),
+            os_code,
+        });
     }
 
     let mut query_ptr: *mut c_void = ptr::null_mut();
@@ -112,7 +161,7 @@ pub fn open_dvc(channel_name: &str) -> io::Result<(DvcReader, DvcWriter, DvcCanc
         unsafe {
             WTSVirtualChannelClose(wts_handle);
         }
-        return Err(err);
+        return Err(DvcOpenError::Io(err));
     }
 
     let dup_res = (|| -> io::Result<OwnedHandle> {
@@ -157,7 +206,7 @@ pub fn open_dvc(channel_name: &str) -> io::Result<(DvcReader, DvcWriter, DvcCanc
             unsafe {
                 WTSVirtualChannelClose(wts_handle);
             }
-            return Err(e);
+            return Err(DvcOpenError::Io(e));
         }
     };
 

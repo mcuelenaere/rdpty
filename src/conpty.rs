@@ -11,13 +11,13 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use crate::win32::{
-    hresult_error, last_os_error, ClosePseudoConsole, CreatePipe, CreateProcessW,
+    hresult_error, last_os_error, wait_multiple, ClosePseudoConsole, CreatePipe, CreateProcessW,
     CreatePseudoConsole, DeleteProcThreadAttributeList, GetExitCodeProcess, GetLastError,
     InitializeProcThreadAttributeList, OwnedHandle, ReadFile, ResizePseudoConsole,
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, WriteFile, COORD,
     ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, EXTENDED_STARTUPINFO_PRESENT, FALSE, HANDLE,
-    HPCON, INFINITE, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-    STARTUPINFOEXW, WAIT_OBJECT_0,
+    HPCON, INFINITE, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
+    WAIT_OBJECT_0,
 };
 
 struct PseudoConsoleHandle {
@@ -158,6 +158,30 @@ impl ConPtyControl {
         if res != WAIT_OBJECT_0 {
             return Err(last_os_error("WaitForSingleObject(child process)"));
         }
+        self.exit_code()
+    }
+
+    /// Block until either the child process exits or `cancel_event` is signaled.
+    ///
+    /// Returns `Ok(Some(exit_code))` if the child exited naturally, or `Ok(None)`
+    /// if cancelled (after terminating the child process).
+    pub fn wait_exit_or_cancel(&self, cancel_event: HANDLE) -> io::Result<Option<u32>> {
+        let handles = [self.process.raw(), cancel_event];
+        match wait_multiple(&handles, INFINITE)? {
+            Some(0) => Ok(Some(self.exit_code()?)),
+            Some(1) => {
+                self.terminate();
+                // Wait briefly for the process handle to finish tearing down.
+                unsafe {
+                    WaitForSingleObject(self.process.raw(), 2000);
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn exit_code(&self) -> io::Result<u32> {
         let mut exit_code: u32 = 0;
         let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut exit_code) };
         if ok == FALSE {

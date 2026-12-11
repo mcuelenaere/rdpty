@@ -3,33 +3,42 @@
 //! This module is platform-independent so both the Windows remote agent and a
 //! custom open-source RDP client can share the exact same frame codec.
 //!
-//! ## Wire Format
+//! ## Wire Format (`rdpty::v1`)
 //!
-//! Every message carried inside the DVC byte stream is framed as:
+//! Every message carried inside the DVC byte stream is framed with a 9-byte
+//! little-endian header supporting multiple parallel ConPTY shells over a
+//! single DVC connection:
 //!
 //! ```text
-//! +----------+----------------------+------------------------+
-//! | type: u8 | payload_len: u32 LE  | payload: [u8; len]     |
-//! +----------+----------------------+------------------------+
+//! +----------+---------------------+----------------------+------------------------+
+//! | type: u8 | session_id: u32 LE  | payload_len: u32 LE  | payload: [u8; len]     |
+//! +----------+---------------------+----------------------+------------------------+
 //! ```
 //!
-//! | Type   | Name     | Direction       | Payload                                             |
-//! |--------|----------|-----------------|-----------------------------------------------------|
-//! | `0x01` | `Data`   | Bidirectional   | Raw VT100/ANSI terminal bytes                       |
-//! | `0x02` | `Resize` | Client → Server | `cols: u16 LE`, `rows: u16 LE`                      |
-//! | `0x03` | `Exit`   | Server → Client | `exit_code: u32 LE`                                 |
-//! | `0x04` | `Error`  | Server → Client | UTF-8 error message                                 |
-//! | `0x05` | `Start`  | Client → Server | `cols: u16 LE`, `rows: u16 LE`, `cmd: UTF-8` (opt.) |
-//! | `0x06` | `Ping`   | Bidirectional   | Arbitrary opaque bytes                              |
-//! | `0x07` | `Pong`   | Bidirectional   | Echoed payload from `Ping`                          |
+//! | Type   | Name     | Direction       | `session_id` | Payload                                             |
+//! |--------|----------|-----------------|--------------|-----------------------------------------------------|
+//! | `0x01` | `Data`   | Bidirectional   | Shell ID     | Raw VT100/ANSI terminal bytes                       |
+//! | `0x02` | `Resize` | Client → Server | Shell ID     | `cols: u16 LE`, `rows: u16 LE`                      |
+//! | `0x03` | `Exit`   | Server → Client | Shell ID     | `exit_code: u32 LE`                                 |
+//! | `0x04` | `Error`  | Server → Client | Shell or `0` | UTF-8 error message                                 |
+//! | `0x05` | `Start`  | Client → Server | Shell ID     | `cols: u16 LE`, `rows: u16 LE`, `cmd: UTF-8` (opt.) |
+//! | `0x06` | `Ping`   | Bidirectional   | `0`          | Arbitrary opaque bytes                              |
+//! | `0x07` | `Pong`   | Bidirectional   | `0`          | Echoed payload from `Ping`                          |
+//! | `0x08` | `Close`  | Client → Server | Shell ID     | Empty (0 bytes); terminates that shell              |
 
 use std::fmt;
 
 /// Default RDP Dynamic Virtual Channel name.
 pub const DEFAULT_CHANNEL_NAME: &str = "rdpty::v1";
 
-/// Frame header size in bytes (`1` byte type + `4` bytes little-endian length).
-pub const FRAME_HEADER_LEN: usize = 5;
+/// Reserved session ID for channel-wide control frames (`Ping`, `Pong`, channel errors).
+pub const SESSION_ID_CONTROL: u32 = 0;
+
+/// Default shell session ID used in `--immediate` (non-`--wait-for-start`) mode.
+pub const DEFAULT_IMMEDIATE_SESSION_ID: u32 = 1;
+
+/// Frame header size in bytes (`1` byte type + `4` bytes session_id + `4` bytes payload length).
+pub const FRAME_HEADER_LEN: usize = 9;
 
 /// Defensive maximum frame payload length (1 MiB) to guard against corrupt streams.
 pub const MAX_PAYLOAD_LEN: usize = 1024 * 1024;
@@ -51,31 +60,42 @@ pub const CHANNEL_FLAG_ONLY: u32 = CHANNEL_FLAG_FIRST | CHANNEL_FLAG_LAST;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
-    /// Raw terminal byte stream (client keystrokes or ConPTY VT output).
-    Data(Vec<u8>),
-    /// Terminal resize notification (`cols`, `rows`).
-    Resize { cols: u16, rows: u16 },
-    /// Child shell process exited with status code.
-    Exit(u32),
-    /// Server-side error description.
-    Error(String),
-    /// Optional explicit session start with initial geometry and command override.
+    /// Raw terminal byte stream (client keystrokes or ConPTY VT output) for `session_id`.
+    Data { session_id: u32, data: Vec<u8> },
+    /// Terminal resize notification (`cols`, `rows`) for `session_id`.
+    Resize {
+        session_id: u32,
+        cols: u16,
+        rows: u16,
+    },
+    /// Child shell process for `session_id` exited with `exit_code`.
+    Exit { session_id: u32, exit_code: u32 },
+    /// Server-side error description (`session_id = 0` for channel-level errors).
+    Error { session_id: u32, message: String },
+    /// Spawn a new parallel ConPTY shell under `session_id`.
     Start {
+        session_id: u32,
         cols: u16,
         rows: u16,
         command: String,
     },
-    /// Liveness / RTT probe.
+    /// Channel-level liveness / RTT probe (`session_id = 0` on wire).
     Ping(Vec<u8>),
-    /// Response to `Ping`.
+    /// Response to `Ping` (`session_id = 0` on wire).
     Pong(Vec<u8>),
+    /// Terminate and close `session_id` without closing sibling shells or the DVC.
+    Close { session_id: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
     UnknownFrameType(u8),
     PayloadTooLarge(usize),
-    InvalidPayload { kind: &'static str, expected: &'static str, got: usize },
+    InvalidPayload {
+        kind: &'static str,
+        expected: &'static str,
+        got: usize,
+    },
     InvalidUtf8,
     TruncatedPduHeader(usize),
     UnexpectedPduFragment,
@@ -86,17 +106,33 @@ impl fmt::Display for ProtocolError {
         match self {
             Self::UnknownFrameType(t) => write!(f, "unknown frame type: 0x{t:02x}"),
             Self::PayloadTooLarge(len) => {
-                write!(f, "frame payload too large: {len} bytes (max {MAX_PAYLOAD_LEN})")
+                write!(
+                    f,
+                    "frame payload too large: {len} bytes (max {MAX_PAYLOAD_LEN})"
+                )
             }
-            Self::InvalidPayload { kind, expected, got } => {
-                write!(f, "invalid {kind} payload length: expected {expected}, got {got}")
+            Self::InvalidPayload {
+                kind,
+                expected,
+                got,
+            } => {
+                write!(
+                    f,
+                    "invalid {kind} payload length: expected {expected}, got {got}"
+                )
             }
             Self::InvalidUtf8 => write!(f, "invalid UTF-8 in string payload"),
             Self::TruncatedPduHeader(n) => {
-                write!(f, "truncated CHANNEL_PDU_HEADER: got {n} bytes (need {CHANNEL_PDU_HEADER_LEN})")
+                write!(
+                    f,
+                    "truncated CHANNEL_PDU_HEADER: got {n} bytes (need {CHANNEL_PDU_HEADER_LEN})"
+                )
             }
             Self::UnexpectedPduFragment => {
-                write!(f, "received continuation PDU chunk without CHANNEL_FLAG_FIRST")
+                write!(
+                    f,
+                    "received continuation PDU chunk without CHANNEL_FLAG_FIRST"
+                )
             }
         }
     }
@@ -105,6 +141,19 @@ impl fmt::Display for ProtocolError {
 impl std::error::Error for ProtocolError {}
 
 impl Frame {
+    /// Return the session ID associated with this frame (`0` for `Ping`/`Pong`).
+    pub fn session_id(&self) -> u32 {
+        match self {
+            Self::Data { session_id, .. }
+            | Self::Resize { session_id, .. }
+            | Self::Exit { session_id, .. }
+            | Self::Error { session_id, .. }
+            | Self::Start { session_id, .. }
+            | Self::Close { session_id } => *session_id,
+            Self::Ping(_) | Self::Pong(_) => SESSION_ID_CONTROL,
+        }
+    }
+
     /// Encode a frame into wire bytes.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -115,38 +164,58 @@ impl Frame {
     /// Append the encoded frame into `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
-            Frame::Data(bytes) => write_raw_frame(out, 0x01, bytes),
-            Frame::Resize { cols, rows } => {
+            Frame::Data { session_id, data } => write_raw_frame(out, 0x01, *session_id, data),
+            Frame::Resize {
+                session_id,
+                cols,
+                rows,
+            } => {
                 let mut payload = [0u8; 4];
                 payload[0..2].copy_from_slice(&cols.to_le_bytes());
                 payload[2..4].copy_from_slice(&rows.to_le_bytes());
-                write_raw_frame(out, 0x02, &payload);
+                write_raw_frame(out, 0x02, *session_id, &payload);
             }
-            Frame::Exit(code) => {
-                write_raw_frame(out, 0x03, &code.to_le_bytes());
+            Frame::Exit {
+                session_id,
+                exit_code,
+            } => {
+                write_raw_frame(out, 0x03, *session_id, &exit_code.to_le_bytes());
             }
-            Frame::Error(msg) => {
-                write_raw_frame(out, 0x04, msg.as_bytes());
+            Frame::Error {
+                session_id,
+                message,
+            } => {
+                write_raw_frame(out, 0x04, *session_id, message.as_bytes());
             }
-            Frame::Start { cols, rows, command } => {
+            Frame::Start {
+                session_id,
+                cols,
+                rows,
+                command,
+            } => {
                 let cmd_bytes = command.as_bytes();
                 let total_len = 4 + cmd_bytes.len();
                 out.reserve(FRAME_HEADER_LEN + total_len);
                 out.push(0x05);
+                out.extend_from_slice(&session_id.to_le_bytes());
                 out.extend_from_slice(&(total_len as u32).to_le_bytes());
                 out.extend_from_slice(&cols.to_le_bytes());
                 out.extend_from_slice(&rows.to_le_bytes());
                 out.extend_from_slice(cmd_bytes);
             }
-            Frame::Ping(bytes) => write_raw_frame(out, 0x06, bytes),
-            Frame::Pong(bytes) => write_raw_frame(out, 0x07, bytes),
+            Frame::Ping(bytes) => write_raw_frame(out, 0x06, SESSION_ID_CONTROL, bytes),
+            Frame::Pong(bytes) => write_raw_frame(out, 0x07, SESSION_ID_CONTROL, bytes),
+            Frame::Close { session_id } => write_raw_frame(out, 0x08, *session_id, &[]),
         }
     }
 
-    /// Decode a single frame from a known type tag and payload slice.
-    pub fn decode_parts(tag: u8, payload: &[u8]) -> Result<Self, ProtocolError> {
+    /// Decode a single frame from a known type tag, session ID, and payload slice.
+    pub fn decode_parts(tag: u8, session_id: u32, payload: &[u8]) -> Result<Self, ProtocolError> {
         match tag {
-            0x01 => Ok(Frame::Data(payload.to_vec())),
+            0x01 => Ok(Frame::Data {
+                session_id,
+                data: payload.to_vec(),
+            }),
             0x02 => {
                 if payload.len() != 4 {
                     return Err(ProtocolError::InvalidPayload {
@@ -157,7 +226,11 @@ impl Frame {
                 }
                 let cols = u16::from_le_bytes([payload[0], payload[1]]);
                 let rows = u16::from_le_bytes([payload[2], payload[3]]);
-                Ok(Frame::Resize { cols, rows })
+                Ok(Frame::Resize {
+                    session_id,
+                    cols,
+                    rows,
+                })
             }
             0x03 => {
                 if payload.len() != 4 {
@@ -167,14 +240,21 @@ impl Frame {
                         got: payload.len(),
                     });
                 }
-                let code = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                Ok(Frame::Exit(code))
+                let exit_code =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                Ok(Frame::Exit {
+                    session_id,
+                    exit_code,
+                })
             }
             0x04 => {
-                let msg = std::str::from_utf8(payload)
+                let message = std::str::from_utf8(payload)
                     .map_err(|_| ProtocolError::InvalidUtf8)?
                     .to_owned();
-                Ok(Frame::Error(msg))
+                Ok(Frame::Error {
+                    session_id,
+                    message,
+                })
             }
             0x05 => {
                 if payload.len() < 4 {
@@ -189,18 +269,34 @@ impl Frame {
                 let command = std::str::from_utf8(&payload[4..])
                     .map_err(|_| ProtocolError::InvalidUtf8)?
                     .to_owned();
-                Ok(Frame::Start { cols, rows, command })
+                Ok(Frame::Start {
+                    session_id,
+                    cols,
+                    rows,
+                    command,
+                })
             }
             0x06 => Ok(Frame::Ping(payload.to_vec())),
             0x07 => Ok(Frame::Pong(payload.to_vec())),
+            0x08 => {
+                if !payload.is_empty() {
+                    return Err(ProtocolError::InvalidPayload {
+                        kind: "Close",
+                        expected: "0 bytes",
+                        got: payload.len(),
+                    });
+                }
+                Ok(Frame::Close { session_id })
+            }
             other => Err(ProtocolError::UnknownFrameType(other)),
         }
     }
 }
 
-fn write_raw_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+fn write_raw_frame(out: &mut Vec<u8>, tag: u8, session_id: u32, payload: &[u8]) {
     out.reserve(FRAME_HEADER_LEN + payload.len());
     out.push(tag);
+    out.extend_from_slice(&session_id.to_le_bytes());
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(payload);
 }
@@ -228,12 +324,10 @@ impl FrameDecoder {
         }
 
         let tag = self.buf[0];
-        let payload_len = u32::from_le_bytes([
-            self.buf[1],
-            self.buf[2],
-            self.buf[3],
-            self.buf[4],
-        ]) as usize;
+        let session_id =
+            u32::from_le_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
+        let payload_len =
+            u32::from_le_bytes([self.buf[5], self.buf[6], self.buf[7], self.buf[8]]) as usize;
 
         if payload_len > MAX_PAYLOAD_LEN {
             self.buf.clear();
@@ -245,7 +339,7 @@ impl FrameDecoder {
             return Ok(None);
         }
 
-        let res = Frame::decode_parts(tag, &self.buf[FRAME_HEADER_LEN..total_len]);
+        let res = Frame::decode_parts(tag, session_id, &self.buf[FRAME_HEADER_LEN..total_len]);
         self.buf.drain(..total_len);
         Ok(Some(res?))
     }
@@ -343,17 +437,41 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_all_frames() {
+    fn round_trip_all_multiplexed_frames() {
         let frames = vec![
-            Frame::Data(b"echo hello\r\n".to_vec()),
-            Frame::Resize { cols: 132, rows: 43 },
-            Frame::Exit(0),
-            Frame::Exit(42),
-            Frame::Error("spawn failed".to_string()),
             Frame::Start {
+                session_id: 1,
                 cols: 120,
                 rows: 30,
                 command: "pwsh.exe".to_string(),
+            },
+            Frame::Start {
+                session_id: 2,
+                cols: 80,
+                rows: 24,
+                command: "cmd.exe".to_string(),
+            },
+            Frame::Data {
+                session_id: 1,
+                data: b"echo hello\r\n".to_vec(),
+            },
+            Frame::Resize {
+                session_id: 2,
+                cols: 132,
+                rows: 43,
+            },
+            Frame::Close { session_id: 2 },
+            Frame::Exit {
+                session_id: 1,
+                exit_code: 0,
+            },
+            Frame::Exit {
+                session_id: 2,
+                exit_code: 42,
+            },
+            Frame::Error {
+                session_id: 3,
+                message: "spawn failed".to_string(),
             },
             Frame::Ping(vec![1, 2, 3, 4]),
             Frame::Pong(vec![1, 2, 3, 4]),
@@ -375,6 +493,9 @@ mod tests {
         }
 
         assert_eq!(decoded, frames);
+        assert_eq!(frames[0].session_id(), 1);
+        assert_eq!(frames[1].session_id(), 2);
+        assert_eq!(frames[8].session_id(), SESSION_ID_CONTROL);
     }
 
     #[test]
@@ -410,18 +531,25 @@ mod tests {
     }
 
     #[test]
-    fn decoder_rejects_oversized_and_invalid_resize() {
+    fn decoder_rejects_oversized_and_invalid_payloads() {
         let mut dec = FrameDecoder::new();
-        // Resize with only 2 bytes instead of 4
-        dec.push(&[0x02, 2, 0, 0, 0, 80, 0]);
+        // Resize (tag=0x02, session_id=1, len=2 instead of 4)
+        dec.push(&[0x02, 1, 0, 0, 0, 2, 0, 0, 0, 80, 0]);
         assert!(matches!(
             dec.next_frame(),
             Err(ProtocolError::InvalidPayload { kind: "Resize", .. })
         ));
 
+        // Close with non-empty payload
+        dec.push(&[0x08, 1, 0, 0, 0, 1, 0, 0, 0, 0xFF]);
+        assert!(matches!(
+            dec.next_frame(),
+            Err(ProtocolError::InvalidPayload { kind: "Close", .. })
+        ));
+
         // Oversized payload
         let huge = (MAX_PAYLOAD_LEN as u32) + 1;
-        let mut bad = vec![0x01];
+        let mut bad = vec![0x01, 0, 0, 0, 0];
         bad.extend_from_slice(&huge.to_le_bytes());
         dec.push(&bad);
         assert_eq!(
