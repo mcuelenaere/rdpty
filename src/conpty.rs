@@ -45,7 +45,7 @@ impl PseudoConsoleHandle {
         let guard = self
             .hpc
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "ConPTY lock poisoned"))?;
+            .map_err(|_| io::Error::other("ConPTY lock poisoned"))?;
         let Some(hpc) = *guard else {
             return Ok(());
         };
@@ -53,8 +53,7 @@ impl PseudoConsoleHandle {
             X: cols.clamp(1, i16::MAX as u16) as i16,
             Y: rows.clamp(1, i16::MAX as u16) as i16,
         };
-        unsafe { ResizePseudoConsole(hpc, coord) }
-            .map_err(|e| win_error("ResizePseudoConsole", e))
+        unsafe { ResizePseudoConsole(hpc, coord) }.map_err(|e| win_error("ResizePseudoConsole", e))
     }
 
     /// Explicitly close the pseudo console. This causes `conhost.exe` to flush
@@ -124,7 +123,7 @@ impl ConPtyControl {
         let pipe = self
             .pipe_write
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "ConPTY input lock poisoned"))?;
+            .map_err(|_| io::Error::other("ConPTY input lock poisoned"))?;
         while !data.is_empty() {
             let chunk_len = data.len().min(u32::MAX as usize);
             let mut written: u32 = 0;
@@ -203,7 +202,11 @@ impl ConPtyControl {
 }
 
 /// Spawn `command` attached to a fresh ConPTY with dimensions `(cols, rows)`.
-pub fn spawn_conpty(command: &str, cols: u16, rows: u16) -> io::Result<(ConPtyControl, ConPtyOutput)> {
+pub fn spawn_conpty(
+    command: &str,
+    cols: u16,
+    rows: u16,
+) -> io::Result<(ConPtyControl, ConPtyOutput)> {
     // 1. Create stdin and stdout anonymous pipes for ConPTY.
     let (pty_in_read, parent_in_write) = create_pipe()?;
     let (parent_out_read, pty_out_write) = create_pipe()?;
@@ -232,7 +235,7 @@ pub fn spawn_conpty(command: &str, cols: u16, rows: u16) -> io::Result<(ConPtyCo
     }
 
     // Allocate pointer-aligned backing storage for the attribute list.
-    let attr_words = (attr_size + size_of::<usize>() - 1) / size_of::<usize>();
+    let attr_words = attr_size.div_ceil(size_of::<usize>());
     let mut attr_storage = vec![0usize; attr_words.max(1)];
     let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_storage.as_mut_ptr() as *mut c_void);
 
@@ -296,7 +299,7 @@ pub fn spawn_conpty(command: &str, cols: u16, rows: u16) -> io::Result<(ConPtyCo
     // Close the main thread handle immediately; we only track the process handle.
     let _thread_handle = OwnedHandle::new(pi.hThread);
     let process = OwnedHandle::new(pi.hProcess)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "CreateProcessW returned null handle"))?;
+        .ok_or_else(|| io::Error::other("CreateProcessW returned null handle"))?;
 
     let control = ConPtyControl {
         pty,
@@ -317,8 +320,8 @@ fn create_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     unsafe { CreatePipe(&mut read_h, &mut write_h, None, 0) }
         .map_err(|e| win_error("CreatePipe", e))?;
     let r = OwnedHandle::new(read_h)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "CreatePipe read handle invalid"))?;
+        .ok_or_else(|| io::Error::other("CreatePipe read handle invalid"))?;
     let w = OwnedHandle::new(write_h)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "CreatePipe write handle invalid"))?;
+        .ok_or_else(|| io::Error::other("CreatePipe write handle invalid"))?;
     Ok((r, w))
 }

@@ -771,7 +771,7 @@ fn acquire_single_instance(channel_name: &str) -> io::Result<Option<OwnedHandle>
         .map_err(|e| win_error("CreateMutexW", e))?;
     let last_err = unsafe { GetLastError() };
     let owned = OwnedHandle::new(handle)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "CreateMutexW returned invalid handle"))?;
+        .ok_or_else(|| io::Error::other("CreateMutexW returned invalid handle"))?;
 
     if last_err == ERROR_ALREADY_EXISTS {
         return Ok(None);
@@ -803,15 +803,13 @@ fn create_hicon(size: usize, badge: IconBadge) -> io::Result<HICON> {
     unsafe {
         let hdc = GetDC(None);
         let mut bits: *mut c_void = ptr::null_mut();
-        let hbm_color_res =
-            CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let hbm_color_res = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
         ReleaseDC(None, hdc);
 
         let hbm_color = hbm_color_res.map_err(|e| win_error("CreateDIBSection", e))?;
         if bits.is_null() {
             let _ = DeleteObject(HGDIOBJ::from(hbm_color));
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "CreateDIBSection returned null pixel buffer",
             ));
         }
@@ -819,7 +817,7 @@ fn create_hicon(size: usize, badge: IconBadge) -> io::Result<HICON> {
         ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
 
         // Monochrome AND mask (all zeros; Windows uses the 32bpp alpha channel).
-        let stride = ((size + 15) / 16) * 2;
+        let stride = size.div_ceil(16) * 2;
         let mask_bits = vec![0u8; stride * size];
         let hbm_mask = CreateBitmap(
             size_i32,

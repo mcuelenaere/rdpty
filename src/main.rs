@@ -14,6 +14,7 @@ enum RunMode {
     Install,
     Uninstall,
     Status,
+    Version,
     Help,
 }
 
@@ -46,6 +47,7 @@ impl Default for CliArgs {
     }
 }
 
+#[cfg(any(windows, test))]
 impl CliArgs {
     fn tray_wait_for_start(&self) -> bool {
         self.wait_for_start.unwrap_or(true)
@@ -114,6 +116,7 @@ fn print_usage() {
          \x20 --retry-ms <MS>     Retry delay in ms when channel isn't ready (tray default: {DEFAULT_TRAY_RETRY_MS})\n\
          \x20 --loop              Re-open the channel after a session ends (for --no-tray mode)\n\
          \x20 --no-start          With --install, register autostart without launching immediately\n\
+         \x20 -V, --version       Show version information\n\
          \x20 -h, --help          Show this help message"
     );
 }
@@ -126,6 +129,10 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
         match arg.as_str() {
             "-h" | "--help" => {
                 cfg.mode = RunMode::Help;
+                return Ok(cfg);
+            }
+            "-V" | "--version" => {
+                cfg.mode = RunMode::Version;
                 return Ok(cfg);
             }
             "--tray" => {
@@ -224,6 +231,11 @@ fn main() {
         RunMode::Help => {
             attach_parent_console_if_needed();
             print_usage();
+            return;
+        }
+        RunMode::Version => {
+            attach_parent_console_if_needed();
+            println!("rdpty {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         RunMode::Install => {
@@ -373,6 +385,10 @@ fn main() {
             print_usage();
             return;
         }
+        Ok(cfg) if cfg.mode == RunMode::Version => {
+            println!("rdpty {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
         Ok(_) => {}
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -423,16 +439,35 @@ mod tests {
         assert!(cfg.no_start);
         assert_eq!(
             cfg.persisted_tray_args(),
-            vec!["--channel", "custom::v2", "--cmd", "pwsh.exe", "--immediate"]
+            vec![
+                "--channel",
+                "custom::v2",
+                "--cmd",
+                "pwsh.exe",
+                "--immediate"
+            ]
         );
     }
 
     #[test]
     fn cli_mode_parses_loop_and_retry() {
-        let cfg = parse(&["--no-tray", "--wait-for-start", "--loop", "--retry-ms", "750"]).unwrap();
+        let cfg = parse(&[
+            "--no-tray",
+            "--wait-for-start",
+            "--loop",
+            "--retry-ms",
+            "750",
+        ])
+        .unwrap();
         assert_eq!(cfg.mode, RunMode::Cli);
         assert_eq!(cfg.wait_for_start, Some(true));
         assert!(cfg.keep_serving);
         assert_eq!(cfg.retry_ms, Some(750));
+    }
+
+    #[test]
+    fn version_flags_select_version_mode() {
+        assert_eq!(parse(&["-V"]).unwrap().mode, RunMode::Version);
+        assert_eq!(parse(&["--version"]).unwrap().mode, RunMode::Version);
     }
 }

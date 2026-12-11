@@ -7,16 +7,14 @@ use std::mem::size_of;
 use std::ptr;
 
 use windows::core::{Error as WinError, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::RemoteDesktop::{
     WTSClientProtocolType, WTSConnectState, WTSDisconnected, WTSFreeMemory,
-    WTSQuerySessionInformationW, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
-    WTS_PROTOCOL_TYPE_RDP, WTS_INFO_CLASS,
+    WTSQuerySessionInformationW, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_INFO_CLASS,
+    WTS_PROTOCOL_TYPE_RDP,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
@@ -74,8 +72,7 @@ impl Drop for OwnedHandle {
 pub fn create_event(manual_reset: bool) -> io::Result<OwnedHandle> {
     let h = unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null()) }
         .map_err(|e| win_error("CreateEventW", e))?;
-    OwnedHandle::new(h)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "CreateEventW returned invalid handle"))
+    OwnedHandle::new(h).ok_or_else(|| io::Error::other("CreateEventW returned invalid handle"))
 }
 
 /// Create a manual-reset, initially unsignaled Win32 event for `OVERLAPPED` I/O.

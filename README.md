@@ -64,6 +64,12 @@ In your open-source RDP client (e.g., IronRDP, FreeRDP, or custom `DRDYNVC` hand
 3. Send `Frame::Start { session_id, cols, rows, command }` whenever the user opens a new terminal tab, `Frame::Data` / `Frame::Resize` for I/O and viewport changes, and `Frame::Close { session_id }` when closing a tab.
    *(In `--immediate` mode, `rdpty` also eagerly spawns an initial shell under `session_id = 1` on DVC open.)*
 
+## Download
+
+Prebuilt standalone Windows binaries (`rdpty.exe` and `rdpty-windows-x86_64.zip`, statically linked with no VC++ Redistributable required) are published on the [GitHub Releases](https://github.com/mcuelenaere/rdpty/releases) page along with `SHA256SUMS.txt`.
+
+> **Note:** Release binaries are currently not Authenticode-signed, so Windows SmartScreen may display a warning on first run. Verify the checksum against `SHA256SUMS.txt` or build from source below.
+
 ## Building & Running
 
 ### Run unit tests (macOS / Linux / Windows)
@@ -95,7 +101,8 @@ cargo build --release
 # Install with custom defaults (persisted into HKCU\...\Run)
 .\rdpty.exe --install --channel my::term --cmd "pwsh.exe"
 
-# Check agent / install / autostart / log status
+# Check version or agent / install / autostart / log status
+.\rdpty.exe --version
 .\rdpty.exe --status
 
 # Remove sign-in autostart, stop the running tray agent, and remove the installed copy
@@ -121,6 +128,11 @@ Logs are written to `%LOCALAPPDATA%\rdpty\rdpty.log` (automatically rotated at 5
 # Custom channel name / shell
 .\rdpty.exe --no-tray --channel my::term --cmd "cmd.exe"
 ```
+
+## Security & Trust Model
+
+- `rdpty` runs inside your interactive Windows RDP session as your standard user account (never elevated) and executes commands received in `Frame::Start` under that user's token.
+- There is no separate authentication layer on top of the RDP Dynamic Virtual Channel — trust is inherited from the RDP session itself. Anyone who can connect to your RDP session with a client implementing `rdpty::v1` can already interact with your desktop, so only run `rdpty` in sessions where you trust the connecting RDP client.
 
 ## License
 

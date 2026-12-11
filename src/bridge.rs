@@ -36,10 +36,19 @@ pub struct SessionConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentState {
     WaitingForRdp,
-    UnsupportedClient { channel: String },
-    Listening { channel: String },
-    Connected { active_shells: usize, summary: String },
-    Error { message: String },
+    UnsupportedClient {
+        channel: String,
+    },
+    Listening {
+        channel: String,
+    },
+    Connected {
+        active_shells: usize,
+        summary: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 impl AgentState {
@@ -203,11 +212,8 @@ impl SessionControl {
             active.cancelled = true;
             set_event(&self.disconnect_event);
             let canceller = active.canceller.clone();
-            let controls: Vec<ConPtyControl> = active
-                .shells
-                .values()
-                .map(|s| s.control.clone())
-                .collect();
+            let controls: Vec<ConPtyControl> =
+                active.shells.values().map(|s| s.control.clone()).collect();
             (canceller, controls)
         };
 
@@ -327,7 +333,9 @@ impl SessionControl {
             control.close_pty();
             return Err(RegisterShellError::LimitReached);
         }
-        active.shells.insert(session_id, ShellEntry { control, command });
+        active
+            .shells
+            .insert(session_id, ShellEntry { control, command });
         Ok(snapshot_shell_state(&active.shells, channel))
     }
 
@@ -355,11 +363,7 @@ impl SessionControl {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            active
-                .shells
-                .values()
-                .map(|s| s.control.clone())
-                .collect()
+            active.shells.values().map(|s| s.control.clone()).collect()
         };
         for ctrl in controls {
             ctrl.terminate();
@@ -656,7 +660,7 @@ fn start_shell(
                     message: msg.clone(),
                 },
             );
-            return Err(io::Error::new(io::ErrorKind::Other, msg));
+            return Err(io::Error::other(msg));
         }
     }
 
@@ -706,9 +710,7 @@ fn start_shell(
                         data: buf[..n].to_vec(),
                     };
                     if let Err(e) = send_frame(&out_writer, &frame) {
-                        log::error(&format!(
-                            "DVC write failed on session {session_id}: {e}"
-                        ));
+                        log::error(&format!("DVC write failed on session {session_id}: {e}"));
                         out_disconnected.store(true, Ordering::SeqCst);
                         out_control.terminate();
                         out_control.close_pty();

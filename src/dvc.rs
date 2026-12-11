@@ -18,12 +18,12 @@ use windows::Win32::Foundation::{
     ERROR_OPERATION_ABORTED, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory, WTSVirtualChannelClose, WTSVirtualChannelOpenEx, WTSVirtualChannelQuery,
     WTSVirtualFileHandle, WTS_CHANNEL_OPTION_DYNAMIC, WTS_CURRENT_SESSION,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::protocol::{PduReassembler, CHANNEL_PDU_HEADER_LEN};
 use crate::win32::{create_overlapped_event, reset_event, win_error, OwnedHandle};
@@ -175,8 +175,7 @@ pub fn open_dvc(channel_name: &str) -> Result<(DvcReader, DvcWriter, DvcCancelle
 
     let dup_res = (|| -> io::Result<OwnedHandle> {
         if query_ptr.is_null() || (query_len as usize) < size_of::<HANDLE>() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "WTSVirtualChannelQuery returned invalid handle buffer",
             ));
         }
@@ -198,7 +197,7 @@ pub fn open_dvc(channel_name: &str) -> Result<(DvcReader, DvcWriter, DvcCancelle
         .map_err(|e| win_error("DuplicateHandle(WTSVirtualFileHandle)", e))?;
 
         OwnedHandle::new(dup_handle)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "duplicated DVC handle is invalid"))
+            .ok_or_else(|| io::Error::other("duplicated DVC handle is invalid"))
     })();
 
     unsafe {
@@ -318,7 +317,7 @@ impl DvcWriter {
         let event = self
             .state
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "DVC writer lock poisoned"))?;
+            .map_err(|_| io::Error::other("DVC writer lock poisoned"))?;
 
         while !data.is_empty() {
             reset_event(&event);

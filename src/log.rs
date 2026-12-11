@@ -29,7 +29,9 @@ pub fn log_file_path() -> PathBuf {
     }
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
         if !local_app_data.is_empty() {
-            return PathBuf::from(local_app_data).join("rdpty").join("rdpty.log");
+            return PathBuf::from(local_app_data)
+                .join("rdpty")
+                .join("rdpty.log");
         }
     }
     std::env::temp_dir().join("rdpty.log")
@@ -61,7 +63,7 @@ fn write_entry(level: &str, msg: &str) {
     let line = format!("[{ts}] [{level}] {msg}\n");
 
     if STDERR_ENABLED.load(Ordering::Relaxed) {
-        eprint!("[rdpty] {msg}\n");
+        eprintln!("[rdpty] {msg}");
     }
 
     let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));

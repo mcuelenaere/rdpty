@@ -16,10 +16,10 @@ impl IconBadge {
     /// Status dot RGBA color `(r, g, b)`.
     fn rgb(self) -> (u8, u8, u8) {
         match self {
-            Self::Idle => (148, 163, 184),      // Slate gray
-            Self::Listening => (56, 189, 248),  // Sky blue
-            Self::Connected => (34, 197, 94),   // Emerald green
-            Self::Error => (239, 68, 68),       // Red
+            Self::Idle => (148, 163, 184),     // Slate gray
+            Self::Listening => (56, 189, 248), // Sky blue
+            Self::Connected => (34, 197, 94),  // Emerald green
+            Self::Error => (239, 68, 68),      // Red
         }
     }
 }

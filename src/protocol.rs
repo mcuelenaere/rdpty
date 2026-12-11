@@ -324,8 +324,7 @@ impl FrameDecoder {
         }
 
         let tag = self.buf[0];
-        let session_id =
-            u32::from_le_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
+        let session_id = u32::from_le_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
         let payload_len =
             u32::from_le_bytes([self.buf[5], self.buf[6], self.buf[7], self.buf[8]]) as usize;
 
@@ -367,18 +366,9 @@ impl PduReassembler {
             return Err(ProtocolError::TruncatedPduHeader(raw_chunk.len()));
         }
 
-        let total_len = u32::from_le_bytes([
-            raw_chunk[0],
-            raw_chunk[1],
-            raw_chunk[2],
-            raw_chunk[3],
-        ]) as usize;
-        let flags = u32::from_le_bytes([
-            raw_chunk[4],
-            raw_chunk[5],
-            raw_chunk[6],
-            raw_chunk[7],
-        ]);
+        let total_len =
+            u32::from_le_bytes([raw_chunk[0], raw_chunk[1], raw_chunk[2], raw_chunk[3]]) as usize;
+        let flags = u32::from_le_bytes([raw_chunk[4], raw_chunk[5], raw_chunk[6], raw_chunk[7]]);
         let data = &raw_chunk[CHANNEL_PDU_HEADER_LEN..];
 
         let is_first = (flags & CHANNEL_FLAG_FIRST) != 0;

@@ -28,9 +28,8 @@ pub fn format_run_command(exe_path: &Path, args: &[String]) -> String {
 }
 
 fn quote_win_arg(arg: &str, always_quote: bool) -> String {
-    let needs_quotes = always_quote
-        || arg.is_empty()
-        || arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
+    let needs_quotes =
+        always_quote || arg.is_empty() || arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
     if !needs_quotes {
         return arg.to_string();
     }
@@ -134,15 +133,8 @@ mod imp {
         let value_name = HSTRING::from(RUN_VALUE_NAME);
         let mut hkey = HKEY::default();
 
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                &subkey,
-                None,
-                KEY_QUERY_VALUE,
-                &mut hkey,
-            )
-        };
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_QUERY_VALUE, &mut hkey) };
         if status == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
@@ -173,7 +165,7 @@ mod imp {
                 return Ok(Some(String::new()));
             }
 
-            let word_len = (byte_len as usize + 1) / 2;
+            let word_len = (byte_len as usize).div_ceil(2);
             let mut buf = vec![0u16; word_len];
             let mut read_bytes = (word_len * 2) as u32;
             let read = unsafe {
@@ -237,9 +229,8 @@ mod imp {
             return Err(io::Error::from_raw_os_error(status.0 as i32));
         }
 
-        let set_status = unsafe {
-            RegSetValueExW(hkey, &value_name, None, REG_SZ, Some(&data_bytes))
-        };
+        let set_status =
+            unsafe { RegSetValueExW(hkey, &value_name, None, REG_SZ, Some(&data_bytes)) };
         unsafe {
             let _ = RegCloseKey(hkey);
         }
@@ -257,9 +248,8 @@ mod imp {
         let value_name = HSTRING::from(RUN_VALUE_NAME);
         let mut hkey = HKEY::default();
 
-        let status = unsafe {
-            RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_SET_VALUE, &mut hkey)
-        };
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_SET_VALUE, &mut hkey) };
         if status == ERROR_FILE_NOT_FOUND {
             return Ok(false);
         }
@@ -408,7 +398,7 @@ mod imp {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "copy failed")))
+        Err(last_err.unwrap_or_else(|| io::Error::other("copy failed")))
     }
 
     fn remove_with_retry(path: &Path) -> io::Result<()> {
@@ -422,7 +412,7 @@ mod imp {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "remove failed")))
+        Err(last_err.unwrap_or_else(|| io::Error::other("remove failed")))
     }
 }
 
