@@ -32,7 +32,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/rdpty.exe dist/rdpty.exe
-          Compress-Archive -Path dist/rdpty.exe, README.md -DestinationPath dist/rdpty-windows-x86_64.zip -Force
+          Compress-Archive -Path dist/rdpty.exe, README.md, LICENSE-MIT, LICENSE-APACHE -DestinationPath dist/rdpty-windows-x86_64.zip -Force
 
           $hashes = @("rdpty.exe", "rdpty-windows-x86_64.zip") | ForEach-Object {
             $h = (Get-FileHash -Path "dist/$_" -Algorithm SHA256).Hash.ToLowerInvariant()

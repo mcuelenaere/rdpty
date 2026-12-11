@@ -3,6 +3,8 @@ name = "rdpty"
 version = "0.1.0"
 edition = "2021"
 description = "Direct Windows ConPTY terminal over an RDP Dynamic Virtual Channel (DVC)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mcuelenaere/rdpty"
 
 [lib]
 name = "rdpty"

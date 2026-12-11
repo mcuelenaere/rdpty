@@ -121,3 +121,12 @@ Logs are written to `%LOCALAPPDATA%\rdpty\rdpty.log` (automatically rotated at 5
 # Custom channel name / shell
 .\rdpty.exe --no-tray --channel my::term --cmd "cmd.exe"
 ```
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
