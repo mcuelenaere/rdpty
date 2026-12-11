@@ -1,0 +1,18 @@
+[package]
+name = "rdpty"
+version = "0.1.0"
+edition = "2021"
+description = "Direct Windows ConPTY terminal over an RDP Dynamic Virtual Channel (DVC)"
+
+[lib]
+name = "rdpty"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rdpty"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
